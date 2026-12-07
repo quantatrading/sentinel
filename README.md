@@ -2,6 +2,28 @@
 
 A small, passive watchdog for Ubuntu 24.04 Gunbot VPS hosts. Python standard library only. Telegram is the UI; there is no listener, web server, database, packet capture, firewall change, trading action, or remote command facility.
 
+## What Sentinel monitors
+
+| Area | What Sentinel observes | When it alerts |
+| --- | --- | --- |
+| Gunbot availability | Matching processes and instance count. A matching parent and its children count as one instance. | A process disappears for two checks, all processes are absent, the count differs from the expected count, or repeated starts reach the threshold (default 5 in 10 minutes). Sentinel also reports recovery. |
+| Gunbot process metrics | PID, runtime, CPU use, resident memory (RSS) and listening ports for each matching process. | These are available in `/processes`. CPU use and RSS are reported without per-process thresholds. |
+| Server DNS | Host-wide lookups observed through systemd-resolved. | A queried domain falls outside the configured exact-name and suffix rules. |
+| Gunbot outbound connections | Sampled TCP and connected UDP destinations, with process ID, IP and port. | A non-loopback IP has no DNS hint from the last 60 seconds, or its latest hint includes an unknown domain. Public-IP alerts include WHOIS registration details when available. |
+| SSH logins | Successful and failed logins in the available SSH journal. | A recent successful login comes from outside the trusted management IPs or networks, or failures reach the threshold (default 30 in about 10 minutes). |
+| Host resources | CPU utilization, uptime, memory use and one-minute load average. | Memory use or load reaches its threshold. Defaults are 90% memory use and a load average of 2 per logical CPU. CPU utilization and uptime are available in `/status`. |
+| Filesystems | Space used on the root filesystem, plus space and inode use on each configured path. | Space or inode use reaches its threshold (both default to 90%), or a configured path cannot be inspected. |
+| Kernel and system health | New kernel out-of-memory events, clock synchronization and Ubuntu’s reboot-required marker. | The kernel logs an out-of-memory event, the clock is unsynchronized or its status is unavailable, or Ubuntu flags a required reboot. |
+| Listening ports | Host TCP listeners and bound UDP endpoints, including address, port and owning process name and user ID. | An endpoint appears, disappears or changes owner relative to the approved baseline. A change from loopback to all interfaces also alerts. |
+| Security files and firewall | Contents or symlink targets, permissions and ownership for SSH configuration and authorized keys, sudo rules, user and group files, cron jobs, local systemd units and UFW configuration and rules. `/security` shows UFW’s saved enabled state and default inbound policy. | A tracked file is added, removed or changed relative to the approved baseline. Verified Snap auto-refresh mount-link changes are reported together. Firewall coverage is limited to saved configuration. |
+| Package and download tools | Sampled runs of `apt`, `apt-get`, `dpkg`, `npm`, `npx`, `pip`, `pip3`, `curl` and `wget`. | A new tool process is observed. The notice identifies the tool, PID and user ID. Short runs can fall between samples. |
+| Installed packages | New install, upgrade, remove and purge records in the dpkg log, plus the dpkg database fingerprint. | A matching action is logged or the database fingerprint changes. |
+| Sentinel itself | Collector status and freshness, check failures, baseline readiness, pending alerts and Telegram delivery gaps. `/selftest` also tests reading and writing private state. | Sentinel reports unavailable checks and a missing baseline. If a Telegram destination permanently rejects an alert, Sentinel records the gap and warns other configured chats when possible. |
+
+See [how each check works](#mechanisms-and-scope), [how to approve a security baseline](#security-baseline-and-additional-checks) and [how cooldowns, muting and delivery limits affect alerts](#alerts-persistence-and-resource-bounds).
+
+## Quick start
+
 Start with [installation](#install-on-the-vps), then read the [configuration reference](docs/configuration.md) and [operations and troubleshooting guide](docs/operations.md). Developers should read [CONTRIBUTING.md](CONTRIBUTING.md). See [SECURITY.md](SECURITY.md) for privacy and reporting guidance, and [the publication review](docs/publication-review.md) for review scope and validation.
 
 Download `sentinel-0.3.21.tar.gz` and its `.sha256` file from
