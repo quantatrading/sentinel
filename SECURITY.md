@@ -22,7 +22,10 @@ data is not authenticated or proof of identity. There is currently no configurat
 switch to disable enrichment. Do not deploy where that data flow is unacceptable.
 
 The fixed root collector hashes selected security files and inspects process and
-socket metadata. It has broad read privileges. The Telegram process permanently
+socket metadata. The unit permits the AF_NETLINK address family for read-only
+socket diagnostics. No additional capabilities are granted. Reports can include
+systemd service names and socket UIDs. Raw cgroup paths and kernel socket
+cookies stay out of reports and saved state. The collector has broad read privileges. The Telegram process permanently
 drops privileges, and the collector receives no bot token or command channel.
 This boundary is not protection against a compromised host administrator.
 

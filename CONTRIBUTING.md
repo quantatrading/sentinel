@@ -25,6 +25,7 @@ invalid token and does not verify real Telegram delivery.
 | --- | --- |
 | `sentinel.py` | Configuration, collector streams, observations, Telegram authorization/delivery, reports and CLI |
 | `sentinel_checks.py` | Fixed host inventory, baselines, listeners, tools, package and health checks |
+| `sentinel_sockets.py` | Linux socket diagnostics and cgroup service lookup |
 | `sentinel_whois.py` | Bounded unprivileged WHOIS worker and cache |
 | `sentinel_incidents.py` | Persistent change lifecycle, owner evidence and scoped approval |
 | `sentinel_baseline.py` | Telegram baseline review, confirmation and reference comparison |

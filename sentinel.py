@@ -38,7 +38,7 @@ import sentinel_incidents as incidents
 LOG = logging.getLogger('sentinel')
 MAX_STATE = 4 * 1024 * 1024
 LIMIT = 2000
-VERSION = '0.3.21'
+VERSION = '0.3.22'
 MAX_PENDING = 200
 HELP = """SENTINEL COMMAND GUIDE
 Purpose: inspect host security, monitoring readiness and Gunbot activity.
@@ -53,7 +53,7 @@ STATUS AND READINESS
 ACTIVITY AND EVIDENCE
 /processes - Matching Gunbot processes: PID, runtime, CPU, memory and listening ports.
 /network - Sampled Gunbot outbound connections and available DNS correlation.
-/listeners - System listening/bound endpoints and their observed process owners.
+/listeners [recent [page]] - Services and owners, or recent UDP disappearances.
 /recent - Recent alerts, observation counts and first/last observation times.
 /updates - Observed package/download tools, dpkg changes and reboot status.
 /sentinel [page] - List tracked security changes.
@@ -361,6 +361,8 @@ def report_profile(job):
             return 'CONTACT', 'WARNING', 'Verify the destination against expected activity. DNS correlation is limited; compromise is not established.'
         if key.startswith('snap-approved:'):
             return 'CHANGE', 'INFO', 'Sentinel approved both mount-link changes using verified Snap history.'
+        if key.startswith('transient:'):
+            return 'CHANGE', 'NOTICE', ''
         if key.startswith('incident:'):
             return 'CHANGE', ('WARNING' if job.get('incident_state', 'detected') == 'detected' else 'NOTICE'), 'Review the change using its /sentinel investigate command; approve only if expected.'
         if key.startswith('drift:'):
@@ -823,7 +825,7 @@ class Sentinel:
         self.dirty = True
         if key in self.s['pending'] or (e['settled'] and (once or now - e['settled'] < self.cfg['alert_cooldown_minutes'] * 60)):
             return
-        message = text if key.startswith(('incident:', 'snap-approved:')) else f"{self.cfg['server_name']} - {text}\nFirst seen: {stamp(e['first'])}\nCount: {e['count']}"
+        message = text if key.startswith(('incident:', 'snap-approved:', 'transient:')) else f"{self.cfg['server_name']} - {text}\nFirst seen: {stamp(e['first'])}\nCount: {e['count']}"
         self.s['recent'] = (self.s['recent'] + [f'{stamp(now)} {message[:800]}'])[-100:]
         if now < self.s['mute_until'] or (now < self.s['maintenance_until'] and key.startswith(('process:', 'gunbot:'))):
             # Intentional mute is distinct from a failed delivery; do not replay muted events.
@@ -863,7 +865,7 @@ class Sentinel:
                     record = self.s['incidents'].get(key.split(':', 1)[1])
                     if record:
                         job.update(text=incidents.render(record), incident_state=record['state'])
-                elif key.startswith('snap-approved:'):
+                elif key.startswith(('snap-approved:', 'transient:')):
                     job['reference'] = key.split(':', 1)[1]
                 if put(self.outgoing, job):
                     rate.append(now)
@@ -1265,6 +1267,27 @@ class Sentinel:
             return HELP
         cmd = parts[0].split('@')[0]
         args = parts[1:]
+        if cmd == '/listeners':
+            if args[:1] == ['recent'] and (len(args) == 1 or len(args) == 2 and args[1].isdecimal()):
+                history = self.host.get('udp_history', [])
+                page = int(args[1]) if len(args) == 2 else 1
+                pages = max(1, (len(history) + 7) // 8)
+                if not 1 <= page <= pages:
+                    return f'Use /listeners recent PAGE with a page from 1 to {pages}.'
+                status = 'UDP sampling unavailable. Earlier records only.\n' if self.host.get('udp_unavailable', True) else ''
+                return (status + f'Recent UDP sockets absent on recheck (UTC, newest first, {page}/{pages})\n' +
+                        ('\n'.join(history[(page - 1) * 8:page * 8]) or 'No recent observations.'))
+            if args:
+                return 'Use /listeners or /listeners recent.'
+            if not self.host.get('health', {}).get('listeners_tools', self.health.get('listeners_tools', '')).startswith('ok'):
+                return status_line('Listeners', 'UNKNOWN', 'inspection unavailable or not yet sampled')
+            lines = []
+            for entry in self.host.get('listener_details', []):
+                evidence = '; '.join(entry.get('processes') or entry['owners']) or 'Service and PID unavailable'
+                state = 'transient, absent on recheck · ' if entry.get('transient') else ''
+                lines.append(f"{checks.listener_key(entry)} · {state}{evidence}")
+            return ('System listeners (not proof of internet reachability):\n' + ('\n'.join(lines[:30])
+                    or status_line('Listeners', 'RUNNING', 'no endpoints in this sample')))[:3800]
         if cmd == '/sentinel':
             return incidents.command(self, args, actor, chat)
         if cmd == '/baseline':
@@ -1338,12 +1361,6 @@ class Sentinel:
             return 'Maintenance updated: ' + ('OFF - Gunbot lifecycle alerts resumed.' if args[0] == 'off' else 'ACTIVE until ' + stamp(self.s['maintenance_until']) + '.\nGunbot lifecycle notices suppressed; security monitoring stays active.')
         if cmd == '/selftest':
             return self.selftest()
-        if cmd == '/listeners':
-            if not self.host.get('health', {}).get('listeners_tools', self.health.get('listeners_tools', '')).startswith('ok'):
-                return status_line('Listeners', 'UNKNOWN', 'inspection unavailable or not yet sampled')
-            return ('System listeners (not proof of internet reachability):\n' + ('\n'.join(
-                f"{x['protocol']} {x['ip']}:{x['port']} PID {x.get('pid', '?')} {' / '.join(x['owners'])}"
-                for x in self.host.get('listener_details', [])[:30]) or status_line('Listeners', 'RUNNING', 'no endpoints in this sample')))[:3800]
         if cmd == '/health':
             failure = self.s['last_listener_failure']
             historical = (f"\nLast recorded listener scan failure (historical): {stamp(failure['at'])}\n{failure['reason']}"
@@ -1530,6 +1547,8 @@ def collect(process_name):
                 value['host'] = host.sample()
                 emit('snapshot', value)
                 sampled, next_sample = now, now + 10
+            else:
+                host.udp.poll()
     except BrokenPipeError:
         pass
     finally:

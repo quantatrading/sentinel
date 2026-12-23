@@ -60,6 +60,20 @@ into a public issue.
 | Service stops safely | Use the logged error type, errno and code location; exception text is deliberately hidden to protect credentials |
 | Start limit reached | Correct the cause, then `sudo systemctl reset-failed sentinel` and `sudo systemctl start sentinel` |
 
+## Listener attribution
+
+Use `/listeners` for the last full scan and `/listeners recent` for recent UDP
+history. `/listeners recent 2` opens the second page. The history resets on
+collector restart. A missing PID means the process could not be matched to
+the socket. The socket UID can differ from the current process UID.
+
+The systemd unit permits `AF_NETLINK` for socket diagnostics without adding
+capabilities. The service lookup covers up to 4,096 cgroup directories across
+16 levels. A missing cgroup, an unrecognised unit or a session scope may leave
+the service unknown. On a diagnostics failure, `/health` reports the procfs
+fallback. It can still identify a service from a matching process. Never
+infer a missing service from a later user of the same port.
+
 ## Host checks unavailable
 
 `listeners_tools` covers the system listener/owner inventory and sampled package

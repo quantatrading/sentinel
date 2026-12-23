@@ -41,7 +41,8 @@ RestrictRealtime=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictNamespaces=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# The collector reads UID and cgroup ID via NETLINK_SOCK_DIAG.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 SocketBindDeny=any
 # Launcher starts the one-way collector, then permanently drops the main UID/capabilities.
 # DNS monitor connects to a mode-0600 socket owned by systemd-resolve.

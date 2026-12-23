@@ -155,7 +155,11 @@ def valid_state(records):
     for ref, record in records.items():
         if not isinstance(ref, str) or not re.fullmatch(r'[A-F0-9]{8}', ref):
             return False
-        if not isinstance(record, dict) or set(record) - {'snap'} != FIELDS or record['ref'] != ref:
+        if not isinstance(record, dict) or set(record) - {'snap', 'transient'} != FIELDS or record['ref'] != ref:
+            return False
+        if 'transient' in record and (record['transient'] is not True or 'snap' in record
+                                      or record['kind'] != 'listeners' or record['state'] != 'resolved'
+                                      or record['count'] != 1 or record['change'] != 'added'):
             return False
         if 'snap' in record and (not valid_group(record['snap'])
                                  or record['signature'] != checks.digest(record['snap']['members'])):
@@ -190,7 +194,9 @@ def description(change, previous):
         return 'not listening' if change['kind'] == 'listeners' else 'not present'
     if change['kind'] == 'listeners':
         processes = change.get('previous_processes' if previous else 'current_processes', [])
-        return ('; '.join(processes) if processes else '; '.join(value) + ' (PID not recorded)')[:1024] or 'owner unavailable'
+        if processes:
+            return '; '.join(processes)[:1024]
+        return ('; '.join(value) + ' (PID not recorded)')[:1024] if value else 'Service, process and PID unavailable'
     return json.dumps(value, sort_keys=True, ensure_ascii=True)[:1024]
 
 
@@ -198,6 +204,11 @@ def render(record):
     elapsed = max(0, int(record['last'] - record['first']))
     when = dt.datetime.fromtimestamp(record['first'], dt.timezone.utc).strftime('%d %b %H:%M UTC')
     label = ('LISTENER' if record['kind'] == 'listeners' else 'SECURITY FILE') + ' ' + record['change'].upper()
+    transient = record.get('transient', False)
+    if transient:
+        label = 'TRANSIENT SOCKET'
+    elif record['kind'] == 'listeners' and record['name'].startswith(('udp ', 'udp6 ')):
+        label = 'UDP ENDPOINT ' + record['change'].upper()
     state = {'detected': 'CHANGE DETECTED', 'persistent': 'PERSISTENT - unchanged observation',
              'acknowledged': 'ACKNOWLEDGED - baseline unchanged', 'approved': 'APPROVED - reference updated',
              'resolved': 'RESOLVED - difference no longer observed'}[record['state']]
@@ -206,6 +217,15 @@ def render(record):
               f"First detected: {when}\nObserved duration: {elapsed // 3600}h {(elapsed % 3600) // 60:02d}m\n"
               f"Checks: {record['count']:,}\nLast observed: "
               + dt.datetime.fromtimestamp(record['last'], dt.timezone.utc).strftime('%d %b %H:%M UTC'))
+    if transient:
+        result = (f"{label}\n{checks.label(record['name'])}\nObserved: {record['after']}\n"
+                  f"Detected: {when}\nState: RESOLVED - absent on immediate recheck.\n"
+                  "The baseline is unchanged.")
+    elif record['kind'] == 'listeners' and record['name'].startswith(('udp ', 'udp6 ')) and record['change'] != 'removed':
+        if record['count'] == 1:
+            result += '\nSingle UDP observation. Persistence is unconfirmed.'
+        else:
+            result += '\nUDP endpoint observed in multiple samples.'
     if 'snap' in record:
         group = record['snap']
         result = (f"LEGITIMATE SNAP AUTO-REFRESH · CHANGE {group['id']}\n"
@@ -222,7 +242,7 @@ def render(record):
             result += '\nBoth changes are awaiting approval. One approval accepts the pair.'
         else:
             result += f'\nState: {state}'
-    if record['state'] == 'resolved':
+    if record['state'] == 'resolved' and not transient:
         result += '\nAbove details describe the historical change; it is no longer active.'
     result += f"\n/sentinel investigate {record['ref']}"
     if record['state'] in ('detected', 'persistent', 'acknowledged'):
@@ -250,6 +270,12 @@ def observe(app, now):
             record['state'] = 'resolved'
             app.s['pending'].pop('incident:' + record['ref'], None)
             app.dirty = True
+    # Sockets which vanished during inspection are historical evidence only.
+    # Never insert them into the current inventory or offer to approve them.
+    for name, evidence in checks.listener_processes(app.host.get('listener_details', []), transient=True).items():
+        change = dict(kind='listeners', name=name, change='added', before=None, after=[],
+                      current_processes=evidence, fingerprint=checks.digest(evidence), transient=True)
+        active[signature(change)] = change
     for sig, change in active.items():
         record = next((r for r in records.values() if r['signature'] == sig and r['state'] in OPEN), None)
         new_record = record is None
@@ -272,6 +298,10 @@ def observe(app, now):
             if 'snap' in change:
                 record['snap'] = change['snap']
             records[ref] = record
+            if change.get('transient'):
+                record.update(state='resolved', transient=True, count=1, settled=True)
+                app.event('transient:' + ref, render(record), now=now, once=True)
+                continue
             if legacy:
                 app.s['events']['incident:' + ref] = legacy
         record['last'] = now

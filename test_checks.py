@@ -1,5 +1,7 @@
 import json
 import os
+import socket
+import struct
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -97,11 +99,15 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(c.endpoint('00000000000000000000000001000000:01BB'), ('::1', 443))
 
     def proc_fixture(self):
+        # Never mix the machine's real socket table with a synthetic proc tree.
+        self.mock_dump = self.enterContext(patch.object(c.diag, 'dump', side_effect=OSError()))
+        self.units = self.enterContext(patch.object(c.diag, 'service_index', return_value={}))
         proc = self.root / 'proc'
         (proc / 'net').mkdir(parents=True)
         boot = proc / 'sys/kernel/random'
         boot.mkdir(parents=True)
         (boot / 'boot_id').write_text('boot-id')
+        (proc / 'net/udp').write_text('header\n')
         (proc / 'net/tcp').write_text('header\n0: 00000000:0016 00000000:0000 0A 0 0 0 0 0 123\n')
         process = proc / '42'
         (process / 'fd').mkdir(parents=True)
@@ -109,6 +115,158 @@ class CheckTests(unittest.TestCase):
         (process / 'comm').write_text('curl')
         (process / 'stat').write_text('42 (curl) ' + ' '.join(['0'] * 19 + ['999']))
         return process
+
+    def test_transient_udp_retains_socket_uid_after_descriptor_disappears(self):
+        proc = self.proc_fixture().parent
+        (proc / 'net/udp').write_text('header\n0: 00000000:D431 00000000:0000 07 0 0 0 101 0 987\n')
+        original = os.readlink
+        def close_udp(fd):
+            (proc / 'net/udp').write_text('header\n')
+            return original(fd)
+        with patch.object(c, 'Path', side_effect=lambda path: self.root / str(path).lstrip('/')), \
+             patch.object(c.os, 'readlink', side_effect=close_udp):
+            listeners, details, _ = c.host_processes()
+        udp = next(item for item in details if item['protocol'] == 'udp')
+        self.assertEqual(udp['socket_uid'], 101)
+        self.assertTrue(udp['transient'])
+        self.assertIn('PID unavailable', ' '.join(udp['processes']))
+        self.assertNotIn('udp 0.0.0.0:54321', listeners)
+
+    def diag_udp(self, cookie=1, group=51, uid=101, inode='987'):
+        return {inode: dict(cookie=cookie, cgroup=group, socket_uid=uid, owners=[],
+                            protocol='udp', ip='0.0.0.0', port=54321)}
+
+    def fake_host(self, *dumps):
+        self.proc_fixture()
+        self.units.return_value = {51: 'example.service', 52: 'other.service'}
+        self.mock_dump.side_effect = dumps
+        self.enterContext(patch.object(c, 'Path', side_effect=lambda path: self.root / str(path).lstrip('/')))
+        return self.root / 'proc/42'
+
+    def test_socket_service_captured_even_when_process_is_gone(self):
+        self.fake_host(self.diag_udp(), {})
+        listeners, details, _ = c.host_processes()
+        self.assertEqual(listeners, {})
+        self.assertEqual(c.listener_processes(details), {})
+        self.assertEqual(c.listener_processes(details, transient=True), {
+            'udp 0.0.0.0:54321': ['example.service · Socket UID 101', 'Process and PID unavailable']})
+        self.assertNotIn('cookie', details[0])
+        self.assertNotIn('cgroup', details[0])
+        self.assertEqual(self.mock_dump.call_count, 2)
+
+    def test_same_inode_and_endpoint_reused_by_another_service(self):
+        process = self.fake_host(self.diag_udp(inode='123'), self.diag_udp(2, 52, 202, '123'))
+        (process / 'cgroup').write_text('0::/system.slice/other.service\n')
+        listeners, details, _ = c.host_processes()
+        self.assertEqual(len(listeners), 1)
+        old, new = details
+        self.assertTrue(old['transient'])
+        self.assertNotIn('pid', old)
+        self.assertNotIn('other.service', str(old))
+        self.assertEqual(new['pid'], 42)
+        self.assertEqual(new['service'], 'other.service')
+        self.assertNotIn('example.service', str(c.listener_processes(details)))
+
+    def test_owner_retry_and_distinct_process_service(self):
+        process = self.fake_host(self.diag_udp(inode='123'), self.diag_udp(inode='123'))
+        (process / 'cgroup').write_text('0::/system.slice/holder.service/workers\n')
+        with patch.object(c.os, 'readlink', side_effect=[FileNotFoundError(), 'socket:[123]']):
+            listeners, details, _ = c.host_processes()
+        self.assertEqual(len(listeners), 1)
+        self.assertIn('holder.service', str(details[0]['processes']))
+        self.assertEqual(details[0]['service'], 'example.service')
+        self.assertEqual(details[0]['pid'], 42)
+        self.assertNotIn('holder.service', str(listeners))
+
+    def test_fallback_to_process_service_and_unavailable_owner(self):
+        process = self.fake_host(self.diag_udp(group=None, inode='123'), self.diag_udp(group=None, inode='123'))
+        (process / 'cgroup').write_text('0::/system.slice/worker@one.service/subgroup\n')
+        _, details, _ = c.host_processes()
+        self.assertIn('process service worker@one.service', str(details[0]['processes']))
+        self.assertNotIn('service unavailable', str(details))
+        self.mock_dump.side_effect = [self.diag_udp(group=None), self.diag_udp(group=None)]
+        _, details, _ = c.host_processes()
+        self.assertIn('service unavailable', str(details))
+        self.assertIn('PID unavailable', str(details))
+        self.assertNotIn('worker@one.service', str(details))
+
+    def test_failed_recheck_is_not_transient(self):
+        self.fake_host(self.diag_udp(), TimeoutError('secret'))
+        listeners, details, _ = c.host_processes()
+        self.assertIn('udp 0.0.0.0:54321', listeners)
+        self.assertNotIn('transient', details[0])
+        self.assertIn('recheck unavailable', str(details))
+        self.assertNotIn('secret', str(details))
+
+    def test_service_index_uses_exact_cgroup_and_nearest_valid_unit(self):
+        system = self.root / 'system.slice'
+        worker = system / 'demo@3.service/worker'
+        worker.mkdir(parents=True)
+        (system / 'fake.service').symlink_to(worker)
+        bad = system / 'unsafe\nmessage.service'
+        bad.mkdir()
+        index = c.diag.service_index(self.root)
+        self.assertEqual(index[worker.stat().st_ino], 'demo@3.service')
+        self.assertNotIn('fake.service', index.values())
+        self.assertIsNone(index[bad.stat().st_ino])
+        self.assertIsNone(c.diag.unit_name('/user@1.service/session-2.scope/subdir'))
+        self.assertEqual(c.diag.unit_name('/user@1.service/app.slice/sub.service'), 'sub.service')
+        self.assertEqual(c.diag.unit_name(r'/system.slice/a\x2db.service'), r'a\x2db.service')
+        self.assertIsNone(c.diag.unit_name('a' * 256 + '.service'))
+
+    def test_quick_udp_polls_preserve_service_across_missing_cgroup_and_failed_reads(self):
+        history = c.UdpHistory()
+        with patch.object(c.diag, 'service_index', return_value={51: 'demo.service'}), \
+             patch.object(c.diag, 'dump', side_effect=[self.diag_udp(), TimeoutError(), {}]) as dump, \
+             patch.object(c.time, 'monotonic', side_effect=[0, .2, 1, 2, 11]):
+            history.poll()
+            history.poll()
+            self.assertEqual(dump.call_count, 1)
+            history.poll()
+            history.poll()
+            self.assertTrue(history.unavailable)
+            self.assertFalse(history.recent)
+            history.poll()
+            self.assertFalse(history.unavailable)
+            self.assertIn('demo.service · Socket UID 101', history.recent[0])
+            self.assertEqual(dump.call_count, 3)
+            dump.assert_called_with(udp_only=True)
+        for i in range(100):
+            history.update(self.diag_udp(cookie=i), {})
+        self.assertEqual(len(history.recent), 32)
+        self.assertNotIn('demo.service', str(history.recent))
+
+    def test_diag_decode_uid_cookie_ipv6_and_cgroup(self):
+        for family, address in [(socket.AF_INET, '0.0.0.0'), (socket.AF_INET6, '::1')]:
+            body = bytearray(72)
+            body[0], body[1] = family, 7
+            struct.pack_into('!H', body, 4, 54321)
+            raw = socket.inet_pton(family, address)
+            body[8:8 + len(raw)] = raw
+            struct.pack_into('=Q', body, 44, 2**40)
+            struct.pack_into('=II', body, 64, 101, 987)
+            body += struct.pack('=HHHHQ', 4, 14, 12, 21, 2**42)
+            inode, entry = c.diag.decode(bytes(body), family, 7)
+            self.assertEqual((inode, entry['ip'], entry['port']), ('987', address, 54321))
+            self.assertEqual((entry['socket_uid'], entry['cookie'], entry['cgroup']), (101, 2**40, 2**42))
+            self.assertIsNone(c.diag.decode(bytes(body), family, 10))
+            for invalid in (body[:64], body[:-1], body + bytes(4), body + b'x'):
+                with self.assertRaises(ValueError):
+                    c.diag.decode(bytes(invalid), family, 7)
+
+    def test_netlink_rejects_partial_untrusted_and_interrupted_dumps(self):
+        def msg(size=20, kind=3, flags=0, seq=1, error=0):
+            return struct.pack('=IHHIIi', size, kind, flags, seq, 0, error)
+        with patch.object(socket, 'AF_NETLINK', 16, create=True), patch.object(socket, 'socket') as factory:
+            sock = factory.return_value.__enter__.return_value
+            for data, flags, pid in [(msg(flags=16), 0, 0), (msg(seq=2), 0, 0), (msg(error=-1), 0, 0),
+                                     (msg(kind=2), 0, 0), (msg(size=99), 0, 0), (b'x', 0, 0),
+                                     (msg(), 0, 42), (msg(), socket.MSG_TRUNC, 0)]:
+                sock.recvmsg.return_value = (data, [], flags, (pid, 0))
+                with self.assertRaises(ValueError):
+                    c.diag.dump()
+            sock.recvmsg.side_effect = [(msg(seq=i), [], 0, (0, 0)) for i in range(1, 5)]
+            self.assertEqual(c.diag.dump(), {})
 
     def test_host_listener_ownership_and_boot_scoped_tool_identity(self):
         self.proc_fixture()

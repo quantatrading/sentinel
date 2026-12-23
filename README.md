@@ -1,4 +1,4 @@
-# Sentinel 0.3.21
+# Sentinel 0.3.22
 
 A small, passive watchdog for Ubuntu 24.04 Gunbot VPS hosts. Python standard library only. Telegram is the UI; there is no listener, web server, database, packet capture, firewall change, trading action, or remote command facility.
 
@@ -14,7 +14,7 @@ A small, passive watchdog for Ubuntu 24.04 Gunbot VPS hosts. Python standard lib
 | Host resources | CPU utilization, uptime, memory use and one-minute load average. | Memory use or load reaches its threshold. Defaults are 90% memory use and a load average of 2 per logical CPU. CPU utilization and uptime are available in `/status`. |
 | Filesystems | Space used on the root filesystem, plus space and inode use on each configured path. | Space or inode use reaches its threshold (both default to 90%), or a configured path cannot be inspected. |
 | Kernel and system health | New kernel out-of-memory events, clock synchronization and Ubuntu’s reboot-required marker. | The kernel logs an out-of-memory event, the clock is unsynchronized or its status is unavailable, or Ubuntu flags a required reboot. |
-| Listening ports | Host TCP listeners and bound UDP endpoints, including address, port and owning process name and user ID. | An endpoint appears, disappears or changes owner relative to the approved baseline. A change from loopback to all interfaces also alerts. |
+| Listening ports | Host TCP listeners and bound UDP endpoints, including socket UID, systemd service and process owners where available. | An endpoint appears, disappears or changes owner relative to the approved baseline. A change from loopback to all interfaces also alerts. A socket gone on immediate recheck gets a resolved notice. |
 | Security files and firewall | Contents or symlink targets, permissions and ownership for SSH configuration and authorized keys, sudo rules, user and group files, cron jobs, local systemd units and UFW configuration and rules. `/security` shows UFW’s saved enabled state and default inbound policy. | A tracked file is added, removed or changed relative to the approved baseline. Verified Snap auto-refresh mount-link changes are reported together. Firewall coverage is limited to saved configuration. |
 | Package and download tools | Sampled runs of `apt`, `apt-get`, `dpkg`, `npm`, `npx`, `pip`, `pip3`, `curl` and `wget`. | A new tool process is observed. The notice identifies the tool, PID and user ID. Short runs can fall between samples. |
 | Installed packages | New install, upgrade, remove and purge records in the dpkg log, plus the dpkg database fingerprint. | A matching action is logged or the database fingerprint changes. |
@@ -26,16 +26,16 @@ See [how each check works](#mechanisms-and-scope), [how to approve a security ba
 
 Start with [installation](#install-on-the-vps), then read the [configuration reference](docs/configuration.md) and [operations and troubleshooting guide](docs/operations.md). Developers should read [CONTRIBUTING.md](CONTRIBUTING.md). See [SECURITY.md](SECURITY.md) for privacy and reporting guidance, and [the publication review](docs/publication-review.md) for review scope and validation.
 
-Download `sentinel-0.3.21.tar.gz` and its `.sha256` file from
+Download `sentinel-0.3.22.tar.gz` and its `.sha256` file from
 [GitHub Releases](https://github.com/quantatrading/sentinel/releases/latest).
 Place both in the same directory on your Ubuntu server:
 
 ```bash
-wget https://github.com/quantatrading/sentinel/releases/download/v0.3.21/sentinel-0.3.21.tar.gz
-wget https://github.com/quantatrading/sentinel/releases/download/v0.3.21/sentinel-0.3.21.tar.gz.sha256
-sha256sum --check --strict sentinel-0.3.21.tar.gz.sha256
-tar -xzf sentinel-0.3.21.tar.gz
-cd sentinel-0.3.21
+wget https://github.com/quantatrading/sentinel/releases/download/v0.3.22/sentinel-0.3.22.tar.gz
+wget https://github.com/quantatrading/sentinel/releases/download/v0.3.22/sentinel-0.3.22.tar.gz.sha256
+sha256sum --check --strict sentinel-0.3.22.tar.gz.sha256
+tar -xzf sentinel-0.3.22.tar.gz
+cd sentinel-0.3.22
 sha256sum --check --strict SHA256SUMS
 sudo ./install.sh
 ```
@@ -54,6 +54,7 @@ The Python runtime uses only the standard library. Installation and monitoring r
 | --- | --- | --- |
 | Server DNS | `resolvectl --json=short monitor` | Completed local queries through systemd-resolved only; includes cache hits. Not all server traffic. No PID attribution. |
 | Gunbot identity | `/proc/PID/comm`, `/proc/PID/stat` | Matches exact process name; tracks boot ID, PID and start ticks to distinguish PID reuse. No Gunbot cmdline, environment, executable contents or config reads. Interpreter selectors are inspected separately for tool detection. |
+| Listener ownership | Kernel socket diagnostics, cgroup v2 and process file descriptors | The `/proc/net` fallback retains the socket UID. A service can be identified even if the PID disappears. |
 | Gunbot connections | Socket inode links in `/proc/PID/fd` matched to `/proc/net/{tcp,tcp6,udp,udp6}` | Host network namespace; sampled every 30s. TCP established/SYN-sent and connected UDP. Short-lived connections and unconnected UDP can be missed. |
 | CPU, RAM, uptime, load | `/proc`, `os.getloadavg()` | Process CPU is percent of one CPU; first sample unavailable. RAM uses MemAvailable; process memory is RSS. |
 | Filesystems | `statvfs` on configured `monitored_paths` | Disk and inode thresholds; defaults to `/`. Add paths on each volume you want monitored. |
@@ -99,7 +100,7 @@ Installed paths:
 
 | Path | Ownership/mode | Purpose |
 | --- | --- | --- |
-| `/opt/sentinel/sentinel.py`, `sentinel_checks.py`, `sentinel_whois.py`, `sentinel_baseline.py`, `sentinel_incidents.py` | root:root 0644 | Application, read-only inside the service |
+| `/opt/sentinel/sentinel.py`, `sentinel_checks.py`, `sentinel_sockets.py`, `sentinel_whois.py`, `sentinel_baseline.py`, `sentinel_incidents.py` | root:root 0644 | Application, read-only inside the service |
 | `/opt/sentinel/uninstall.sh` | root:root 0755 | Removal tool, available without the downloaded source |
 | `/etc/sentinel/` | root:root 0700 | Secret directory |
 | `/etc/sentinel/sentinel.env` | root:root 0600 | Telegram token and authorised IDs |
@@ -200,9 +201,27 @@ be individually approved because that could accidentally accept other changes.
 Use full `/baseline review` only when you intend to review and replace the whole
 reference. All authorised Telegram users may acknowledge or approve changes.
 
+The collector reads the socket UID and cgroup ID together before scanning
+process descriptors. It resolves the cgroup to a systemd service where possible
+and shows a different service holding the descriptor separately. A service name
+is cgroup evidence. It cannot establish which application inside a supervisor
+sent a datagram. A UDP client can also bind a wildcard address.
+
+Sentinel immediately rechecks UDP sockets and sockets with no process match.
+A socket already absent on recheck stays out of the live baseline. With baseline
+monitoring active, its resolved notice retains the observation for
+`/sentinel investigate REF` without offering approval. A failed recheck
+leaves the original observation in place and reports the gap.
+
+Between full scans, Sentinel samples unconnected UDP sockets about once per
+second using kernel diagnostics. `/listeners recent` shows up to 32 recently
+disappeared sockets in memory, eight per page, refreshed with each full scan.
+These extra samples do not trigger warnings or change the baseline. Sockets
+that open and close between samples can still be missed.
+
 Listener reports preserve baseline process names, UIDs and PIDs, including
 multiple observed owners. An old baseline without PID metadata reports **PID not
-recorded**; Sentinel cannot reconstruct a missing historical PID. PID metadata is
+recorded**; Sentinel cannot reconstruct a missing historical PID. Service and PID evidence is
 informational and excluded from the baseline digest/comparison so an ordinary
 process restart does not itself create drift. Addresses, ports and owner
 name/UID changes still do. An observed listener does not prove external reachability.
@@ -238,7 +257,8 @@ resolve a change. None of these states establishes that the server is secure.
 | `/mute 1h` | Suppress anomaly notifications for 1 minute-7 days; `s`, `m`, `h`, `d` supported |
 | `/unmute` | Resume future notifications; muted observations remain in history |
 | `/selftest` | State write/read probe, collector freshness, delivery and coverage status |
-| `/listeners` | System TCP listeners and bound UDP endpoints, owners and available PID |
+| `/listeners` | System TCP listeners and bound UDP endpoints with service, socket UID and available process owners |
+| `/listeners recent [page]` | UDP sockets no longer observed, last seen in UTC, service and socket UID |
 | `/sentinel [page]` | Tracked change references and lifecycle status |
 | `/sentinel investigate REF` | Before/after evidence, process owners, duration and checks |
 | `/sentinel acknowledge REF` | Mark reviewed without changing the baseline |
@@ -338,7 +358,7 @@ The uninstaller removes the installed software and its dedicated data. It cannot
 
 ## Release integrity and support
 
-This release identifies itself as 0.3.21 in `/status` and local health output. The installer verifies `SHA256SUMS` before installing source files. A checksum shipped beside a download detects damage but **does not authenticate that download**. You must obtain the source and expected manifest digest through a trusted channel.
+This release identifies itself as 0.3.22 in `/status` and local health output. The installer verifies `SHA256SUMS` before installing source files. A checksum shipped beside a download detects damage but **does not authenticate that download**. You must obtain the source and expected manifest digest through a trusted channel.
 
 For releases, run `python3 release.py` after review and tests. Publish its resulting manifest digest through an independently trusted channel. An optional `SENTINEL_EXPECTED_MANIFEST_SHA256` pin makes the installer fail on a manifest mismatch. Verify that pin/manifest using trusted tooling **before executing the installer**; a modified installer cannot be trusted to verify itself. No signing identity or third-party certification is asserted by this package.
 

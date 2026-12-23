@@ -1,4 +1,5 @@
 """Bounded read-only host checks. No commands or paths are accepted from Telegram."""
+from collections import deque
 import hashlib
 import ipaddress
 import json
@@ -8,6 +9,8 @@ import re
 import stat
 import subprocess
 import time
+
+import sentinel_sockets as diag
 
 MAX_FILES = 512
 MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -170,22 +173,28 @@ def process_link(process, fd):
         raise
 
 
-def host_processes():
+def proc_sockets():
     sockets = {}
-    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     for proto in ('tcp', 'tcp6', 'udp', 'udp6'):
         table = Path('/proc/net') / proto
-        if not table.exists():
+        if proto.endswith('6') and not table.exists():
             continue
         with table.open() as file:
-            next(file)
+            if not next(file, None):
+                raise ValueError('Incomplete socket table')
             for line in file:
                 row = line.split()
                 ip, port = endpoint(row[1])
-                if (row[3] == '0A' or (proto.startswith('udp') and row[3] == '07')) and port:
-                    sockets[row[9]] = {'protocol': proto, 'ip': ip, 'port': port, 'owners': []}
+                if row[3] == ('07' if proto.startswith('udp') else '0A') and port:
+                    sockets[row[9]] = {'protocol': proto, 'ip': ip, 'port': port,
+                                       'socket_uid': int(row[7]), 'owners': []}
                     if len(sockets) > 512:
                         raise ValueError('Listener limit exceeded')
+    return sockets
+
+
+def scan_descriptors(sockets, boot=None):
+    """Match only the sampled inodes. Tool observations belong to the first pass."""
     tools, scanned = {}, 0
     for process in Path('/proc').iterdir():
         if not process.name.isdigit():
@@ -196,7 +205,8 @@ def host_processes():
             operation = 'stat process'
             uid = process.stat().st_uid
             operation = 'read tool selector'
-            found = tool_name(comm, process)
+            found = tool_name(comm, process) if boot else None
+            service = None
             if found:
                 operation = 'read process start time'
                 start = (process / 'stat').read_text().rsplit(')', 1)[1].split()[19]
@@ -215,7 +225,12 @@ def host_processes():
                         if owner not in entry['owners']:
                             entry['owners'].append(owner)
                         entry['pid'] = int(process.name)
+                        if service is None:
+                            service = diag.process_service(process) or ''
                         detail = f'{label(comm)} PID {process.name} UID {uid}'
+                        if service and service != entry.get('service'):
+                            entry['process_service'] = service
+                            detail += f' (process service {service})'
                         if detail not in entry.setdefault('processes', []):
                             entry['processes'].append(detail)
                     scanned += 1
@@ -228,21 +243,112 @@ def host_processes():
             continue
         except PermissionError as error:
             raise ProcessInspectionError(error, operation, process.name, fd_number) from None
+    return tools
+
+
+def listener_key(entry):
+    return f"{entry['protocol']} {entry['ip']}:{entry['port']}"
+
+
+def identify_services(sockets, units):
+    # Resolve by socket cgroup even when there are no userspace FDs left.
+    if any(e.get('cgroup') and e['cgroup'] not in units for e in sockets.values()):
+        units.update(diag.service_index())
+    for entry in sockets.values():
+        service = units.get(entry.get('cgroup'))
+        if service:
+            entry['service'] = service
+
+
+def recheck(sockets, read, units):
+    """A single second dump for all UDP and unidentified sockets, never per port."""
+    targets = {i: e for i, e in sockets.items() if not e['owners'] or e['protocol'].startswith('udp')}
+    if not targets:
+        return
+    try:
+        current = read()
+    except (OSError, ValueError, IndexError):
+        for entry in targets.values():
+            entry['recheck_failed'] = True
+        return  # Inconclusive is not evidence of disappearance.
+    retry = {}
+    changed = set()
+    for inode, entry in targets.items():
+        other = current.get(inode)
+        if not other or any(entry.get(k) != other.get(k) for k in
+                            ('cookie', 'protocol', 'ip', 'port', 'socket_uid', 'cgroup')):
+            entry['transient'] = True
+            changed.add(listener_key(entry))
+            if other:
+                # An FD matched by inode alone may belong to the replacement.
+                entry.pop('pid', None)
+                entry.pop('processes', None)
+                entry.pop('process_service', None)
+                entry['owners'] = []
+        elif not entry['owners']:
+            retry[inode] = entry
+    # A replacement on the same port must neither inherit old evidence nor
+    # generate a false removal. Keep the old observation in the history.
+    for inode, entry in current.items():
+        if listener_key(entry) in changed and (inode not in sockets or sockets[inode].get('transient')):
+            retry[inode] = entry
+            sockets['replacement:' + inode] = entry
+    if retry:
+        identify_services(retry, units)
+        scan_descriptors(retry)
+
+
+def owner_evidence(entry):
+    """Keep the socket creator separate from any current FD holders."""
+    service = entry.get('service')
+    socket = f"Socket UID {entry['socket_uid']}"
+    if service:
+        socket = f'{service} · {socket}'
+    processes = entry.get('processes') or ['Process and PID unavailable']
+    if not service and not entry.get('process_service'):
+        socket += ' · service unavailable'
+    if entry.get('recheck_failed'):
+        socket += ' · recheck unavailable'
+    # Each evidence line must fit the existing baseline schema. Keep long unit
+    # names intact by separating the socket evidence from descriptor holders.
+    return [socket[:320]] + [detail[:320] for detail in processes]
+
+
+def host_processes(history=None):
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    units = diag.service_index()
+    read = diag.dump
+    try:
+        sockets = read()
+    except (OSError, ValueError):
+        read = proc_sockets
+        sockets = read()
+        if history is not None:
+            history.unavailable = True
+    identify_services(sockets, units)
+    tools = scan_descriptors(sockets, boot)
+    recheck(sockets, read, units)
+    if history is not None and read is not proc_sockets:
+        history.update(sockets, units)
     listeners, display = {}, []
     for entry in sockets.values():
-        key = f"{entry['protocol']} {entry['ip']}:{entry['port']}"
-        owners = listeners.setdefault(key, [])
-        owners.extend(x for x in entry['owners'] if x not in owners)
+        entry.pop('cookie', None)
+        entry.pop('cgroup', None)
+        entry['processes'] = owner_evidence(entry)
+        entry['source'] = 'proc' if read is proc_sockets else 'diag'
         display.append(entry)
+        if not entry.get('transient'):
+            owners = listeners.setdefault(listener_key(entry), [])
+            owners.extend(x for x in entry['owners'] if x not in owners)
     return {k: sorted(v) for k, v in listeners.items()}, display, tools
 
 
-def listener_processes(details):
+def listener_processes(details, transient=False):
     result = {}
     for entry in details:
-        key = f"{entry['protocol']} {entry['ip']}:{entry['port']}"
-        result.setdefault(key, []).extend(entry.get('processes', []))
-    return {key: sorted(set(owners)) for key, owners in result.items()}
+        if entry.get('transient', False) == transient:
+            result.setdefault(listener_key(entry), []).extend(entry.get('processes', []))
+    return {key: list(dict.fromkeys(owners)) for key, owners in result.items()}
 
 
 def inventory_digest(value):
@@ -373,22 +479,73 @@ def failure_reason(error):
     return reason + (f' (errno {number})' if type(number) is int else '') + context
 
 
+class UdpHistory:
+    """Supplement full scans without doing a new FD walk or alerting every second."""
+    def __init__(self):
+        self.units = {}
+        self.active = {}
+        self.recent = deque(maxlen=32)
+        self.next_poll = 0
+        self.unavailable = True
+
+    def poll(self):
+        now = time.monotonic()
+        if now < self.next_poll:
+            return
+        self.next_poll = now + 1
+        try:
+            sockets = diag.dump(udp_only=True)
+        except (OSError, ValueError):
+            self.unavailable = True
+            self.next_poll = now + 10
+            return
+        identify_services(sockets, self.units)
+        self.update(sockets, self.units)
+
+    def update(self, sockets, units):
+        self.units = units
+        self.unavailable = False
+        current = {}
+        observed = time.strftime('%d %b %H:%M:%S', time.gmtime())
+        for entry in sockets.values():
+            if not entry['protocol'].startswith('udp'):
+                continue
+            key = (entry['cookie'], listener_key(entry), entry['socket_uid'], entry.get('cgroup'))
+            previous = self.active.get(key, {})
+            service = entry.get('service') or previous.get('service')
+            if service:
+                entry['service'] = service
+            holder = entry.get('process_service') or previous.get('holder')
+            current[key] = dict(service=service, holder=holder, uid=entry['socket_uid'], at=observed)
+        for key, item in self.active.items():
+            if key not in current:
+                service = item['service'] or (f"process service {item['holder']}" if item['holder'] else 'service unavailable')
+                self.recent.appendleft(f"{item['at']} · {key[1]} · {service} · Socket UID {item['uid']}")
+        self.active = current
+
+
 class HostChecks:
     def __init__(self):
         self.packages = PackageLog()
+        self.udp = UdpHistory()
         self.next_slow = 0
         self.slow = {}
 
     def sample(self):
         result = {'health': {}, 'errors': {}}
         try:
-            listeners, display, tools = host_processes()
+            listeners, display, tools = host_processes(self.udp)
             result.update(listeners=listeners, listener_details=display, tools=tools)
             result['health']['listeners_tools'] = 'ok'
+            if display and display[0].get('source') == 'proc':
+                result['health']['listeners_tools'] = 'ok (procfs fallback, socket cgroups unavailable)'
+            if any(e.get('recheck_failed') for e in display):
+                result['health']['listeners_tools'] += ' (socket recheck unavailable)'
         except (OSError, ValueError, IndexError) as error:
             listeners = None
             result['health']['listeners_tools'] = 'unavailable'
             result['errors']['listeners_tools'] = failure_reason(error)
+        result.update(udp_history=list(self.udp.recent), udp_unavailable=self.udp.unavailable)
         try:
             result['packages'] = self.packages.read()
             result['health']['package_log'] = 'ok'

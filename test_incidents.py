@@ -244,6 +244,82 @@ class IncidentTests(unittest.TestCase):
         self.assertEqual(len(self.app.s['incidents']), 2)
         self.assertEqual(sum(r['state'] == 'detected' for r in self.app.s['incidents'].values()), 1)
 
+    def test_transient_service_alert_survives_resolution_dispatch_and_reload(self):
+        self.current = copy.deepcopy(self.before)
+        name = 'udp 0.0.0.0:54321'
+        item = dict(protocol='udp', ip='0.0.0.0', port=54321, owners=[], socket_uid=101,
+                    service='example.service', transient=True)
+        item['processes'] = c.owner_evidence(item)
+        now = time.time()
+        self.app.observation = {'at': now}
+        self.app.observe_host({'baseline': c.compare_inventory(self.current, self.expected), 'inventory_at': now,
+                               'baseline_inventory': self.current, 'listener_details': [item],
+                               'health': {'listeners_tools': 'ok'}})
+        record = self.record()
+        ref = record['ref']
+        self.assertEqual(record['state'], 'resolved')
+        self.assertTrue(record['transient'])
+        self.assertIn('example.service', self.app.command('/listeners'))
+        self.assertIn('absent on recheck', self.app.command('/listeners'))
+        self.sample()
+        self.app.dispatch(now + 1)
+        job = self.app.outgoing.get_nowait()
+        output = s.telegram_report('Test', job)
+        for detail in (name, 'TRANSIENT SOCKET', 'example.service', 'Socket UID 101', 'PID unavailable',
+                       'RESOLVED', '/sentinel investigate ' + ref, 'Ref: ' + ref):
+            self.assertIn(detail, output)
+        for action in ('ACTION REQUIRED', '/sentinel approve', '/sentinel acknowledge'):
+            self.assertNotIn(action, output)
+        self.assertIn('already resolved', self.command('/sentinel approve ' + ref))
+        self.assertIsNone(self.app.s['approved_baseline'])
+        self.assertNotIn(name, self.command('/baseline review'))
+        self.app = s.Sentinel(s.load(self.path), self.path, queue.Queue(), {123})
+        investigation = self.command('/sentinel investigate ' + ref)
+        self.assertIn('example.service', investigation)
+        self.assertNotIn('/sentinel approve', investigation)
+        for invalid in [dict(transient=False), dict(state='detected'), dict(count=2), dict(kind='files')]:
+            self.assertFalse(inc.valid_state({ref: dict(record, **invalid)}))
+
+    def test_live_udp_repeated_samples_and_service_evidence_are_not_baseline_identity(self):
+        name = 'udp6 :::54321'
+        self.current = copy.deepcopy(self.before)
+        self.current['listeners'][name] = ['client uid=101']
+        self.current['listener_processes'][name] = ['example.service · Socket UID 101', 'client PID 23 UID 101']
+        self.sample()
+        record = self.record()
+        self.assertIn('Single UDP observation', inc.render(record))
+        self.assertIn('example.service', inc.render(record))
+        self.sample()
+        self.assertEqual(record['state'], 'persistent')
+        self.assertIn('multiple samples', inc.render(record))
+        self.assertIn('Change approved', self.command('/sentinel approve ' + record['ref']))
+        approved = self.app.s['approved_baseline']
+        self.current['listener_processes'][name] = ['new.service · Socket UID 101', 'client PID 24 UID 101']
+        self.assertEqual(c.inventory_digest(self.current), approved['digest'])
+        self.assertFalse(c.compare_inventory(self.current, approved)['changes'])
+        self.current['listeners'].pop(name)
+        self.current['listener_processes'].pop(name)
+        self.sample()
+        removed = next(x for x in self.app.s['incidents'].values() if x['state'] == 'detected')
+        self.assertIn('example.service', inc.render(removed))
+        self.assertNotIn('new.service', inc.render(removed))
+
+    def test_no_owner_has_explicit_unknown_and_recent_history_is_read_only(self):
+        change = dict(kind='listeners', after=[], current_processes=[])
+        self.assertEqual(inc.description(change, False), 'Service, process and PID unavailable')
+        self.app.host = {'udp_history': ['12:34:56 · udp 0.0.0.0:54321 · example.service · Socket UID 101'],
+                         'udp_unavailable': True}
+        recent = self.app.command('/listeners recent')
+        self.assertIn('sampling unavailable', recent)
+        self.assertIn('example.service', recent)
+        self.assertNotIn('\\n', recent)
+        self.app.host['udp_history'] = [f'fixture {number}' for number in range(32)]
+        self.assertIn('fixture 31', self.app.command('/listeners recent 4'))
+        self.assertNotIn('fixture 31', self.app.command('/listeners recent'))
+        self.assertIn('from 1 to 4', self.app.command('/listeners recent 5'))
+        self.assertFalse(self.app.s['incidents'])
+        self.assertFalse(self.app.s['pending'])
+
     def test_pid_only_change_does_not_change_digest_or_generate_drift(self):
         changed = copy.deepcopy(self.before)
         changed['listener_processes']['tcp 127.0.0.1:35353'] = ['gunthy PID 54321 UID 1000']

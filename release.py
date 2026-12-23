@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import tarfile
 
-FILES = ('sentinel.py', 'sentinel_checks.py', 'sentinel_whois.py', 'test_whois.py', 'test_checks.py', 'sentinel.service', 'sentinel.json.example', 'sentinel.env.example',
+FILES = ('sentinel.py', 'sentinel_checks.py', 'sentinel_sockets.py', 'sentinel_whois.py', 'test_whois.py', 'test_checks.py', 'sentinel.service', 'sentinel.json.example', 'sentinel.env.example',
          'install.sh', 'uninstall.sh', 'README.md', 'test_sentinel.py', 'test_linux.sh',
          'SECURITY_REVIEW.md', 'SECURITY.md', 'CONTRIBUTING.md', 'release.py',
          'docs/configuration.md', 'docs/operations.md', 'docs/publication-review.md',
@@ -17,7 +17,7 @@ FILES = ('sentinel.py', 'sentinel_checks.py', 'sentinel_whois.py', 'test_whois.p
          'test_release.py', 'docs/releases/v0.3.13.md', 'sentinel_baseline.py',
          'test_baseline.py', 'docs/releases/v0.3.14.md', 'sentinel_incidents.py',
          'test_incidents.py', 'docs/releases/v0.3.15.md', 'docs/releases/v0.3.16.md', 'docs/releases/v0.3.17.md', 'docs/releases/v0.3.18.md', 'docs/releases/v0.3.19.md',
-         'docs/releases/v0.3.20.md', 'docs/releases/v0.3.21.md')
+         'docs/releases/v0.3.20.md', 'docs/releases/v0.3.21.md', 'docs/releases/v0.3.22.md')
 EXECUTABLES = {'install.sh', 'uninstall.sh', 'test_linux.sh'}
 
 
